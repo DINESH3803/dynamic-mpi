@@ -184,7 +184,7 @@ All components are node-local: they live in one `ShmRegion` per node and use the
 
 ### 6.2 Verification suites
 
-`shm_region_test` (12 checks), `spsc_queue_test` (10), `spmc_queue_test` (11), `mpsc_queue_test` (12), `chunk_task_engine_test` (9), `control_channel_test` (10), `rendezvous_layer_test` (16, plus `--missing-rank`), `rendezvous_steal_test` (7, plus four `--fault=` scenarios). Test records: `docs/experiments.md` §5–§6.
+`shm_region_test` (12 checks), `spsc_queue_test` (10), `spmc_queue_test` (11), `mpsc_queue_test` (12), `chunk_task_engine_test` (9), `control_channel_test` (10), `rendezvous_layer_test` (16, plus `--missing-rank`), `rendezvous_steal_test` (15 since 2026-12-09, previously 7; plus four `--fault=progress|test|partial|inflight` scenarios and `--missing-rank`, which end in `MPI_Abort(42)` by design). Test records: `docs/experiments.md` §5–§6a. All of these passed with real Intel MPI on 2026-12-09 (single node 1–20 ranks; STEAL and GET also on two nodes × 4 ranks).
 
 ### 6.3 Key design decisions (engineering, not from the slides)
 
@@ -206,3 +206,20 @@ All components are node-local: they live in one `ShmRegion` per node and use the
 - Fixed chunk size (`chunk_bytes`, default 1024 B); popcount is reported, not used.
 - Node-local only: the two-node runs verify independent per-node executions, not cross-node stealing.
 - Not yet used by any stencil executable.
+- The engine's inline copy fallback (a chunk copied directly because no queued task could be popped while the queue was full) has not been triggered by any test run; it depends on timing (every queued task claimed but unfinished).
+
+### 6.5 Actual `RendezvousLayer::progress()` order
+
+As implemented in `src/rendezvous_layer.cpp` (each call is non-blocking and makes no MPI calls):
+
+1. Poll control messages (up to `control_budget`): RTS → sequence check, match or unexpected list; FIN → complete the send; CTS → protocol error.
+2. Matched receives that are not valid STEAL receives: GET copy, or an error decided at match time → FIN pending.
+3. **Engine execution:** `ChunkTaskEngine::progress(task_budget)` (own SPMC queue first, then remote queues).
+4. **Confirmation:** `test_transfer()` on every published STEAL transfer; a confirmed completion → FIN pending.
+5. **Publication:** deferred STEAL receives are published (FIFO, while `in_flight() < table_slots`).
+6. Push FINs (success only for GET or confirmed STEAL; error-FIN only when no task was ever published).
+7. Push error-FINs owed after a sequence fault.
+
+An earlier proposed sequence published STEAL transfers **before** running the engine (poll → match → post → engine progress → completion → FIN). The implemented order runs the engine and the completion checks **before** publishing. Consequences: a transfer published in a call is first executed in the next call; capacity freed by a completion in step 4 is usable for publication in step 5 of the same call; and the fault-injection tests rely on the publishing call executing none of the new transfer's chunks. Both orders give the same correctness guarantees (FIN only after confirmed completion; at most one publication per receive). The implemented order was kept deliberately; changing it would be a separate, reviewed change.
+
+The receive state for a transfer held after an engine fault is named `kRecvStealFailed` in the code (described as `kRecvFailed` in some design notes).

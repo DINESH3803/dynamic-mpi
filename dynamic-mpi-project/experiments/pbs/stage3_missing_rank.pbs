@@ -1,0 +1,61 @@
+#!/bin/bash
+#PBS -N stage3_missing_rank
+#PBS -q workq
+#PBS -l nodes=1:ppn=3
+#PBS -l walltime=00:05:00
+#PBS -j oe
+
+# ============================================================
+# Stage 3 STEAL missing-rank scenario (real MPI), 3 ranks:
+#   mpirun -np 3 rendezvous_steal_test --missing-rank
+# After one completed STEAL transfer, the last node rank never
+# calls shutdown(); the other ranks must detect the fatal
+# shutdown condition (barrier timeout -> RendezvousFatalError)
+# and call MPI_Abort. A nonzero mpirun exit is EXPECTED.
+# EXPECTED FATAL PATH requires: exactly one "NOT calling
+# shutdown", at least one "FATAL caught", an MPI_Abort from the
+# test, mpirun exit != 0, and no "shutdown returned" / "wrong
+# exception" message (which would mean unsafe teardown).
+# ============================================================
+
+BIN=/home/student4/BT2024199/stage3_build
+
+echo "========== STAGE 3 STEAL MISSING-RANK SCENARIO =========="
+date
+echo "Job ID: ${PBS_JOBID:-unknown}"
+echo "Allocated hosts:"
+sort "$PBS_NODEFILE" | uniq -c
+
+module load intel-2018 || { echo "ERROR: module load intel-2018 failed"; exit 2; }
+[ -x "$BIN/rendezvous_steal_test" ] || { echo "ERROR: $BIN/rendezvous_steal_test missing"; exit 2; }
+
+LOG=$(mktemp /tmp/stage3_missing_XXXXXX) || exit 2
+echo "========== FULL TEST OUTPUT =========="
+mpirun -np 3 -ppn 3 -f "$PBS_NODEFILE" "$BIN/rendezvous_steal_test" --missing-rank > "$LOG" 2>&1
+RC=$?
+cat "$LOG"
+
+SKIP=$(grep -c "NOT calling shutdown" "$LOG")
+FATAL=$(grep -c "FATAL caught" "$LOG")
+WARM=$(grep -c "warm-up STEAL transfer OK" "$LOG")
+BAD=$(grep -c -E "shutdown returned although|wrong exception type" "$LOG")
+ABORT=$(grep -c -E "MPI_Abort|calling MPI_Abort" "$LOG")
+
+echo
+echo "========== DIAGNOSTICS =========="
+echo "mpirun exit code:              $RC"
+echo "warm-up transfers OK:          $WARM"
+echo "ranks skipping shutdown:       $SKIP"
+echo "ranks catching fatal error:    $FATAL"
+echo "unsafe-teardown messages:      $BAD"
+echo "MPI_Abort-related lines:       $ABORT"
+grep -E "FATAL caught|is_fatal|NOT calling shutdown|MPI_Abort" "$LOG" || true
+
+if [ "$SKIP" -eq 1 ] && [ "$FATAL" -ge 1 ] && [ "$BAD" -eq 0 ] && [ "$ABORT" -ge 1 ] && [ "$RC" -ne 0 ]; then
+    echo "RESULT: EXPECTED FATAL PATH (mpirun exit $RC)"
+    rm -f "$LOG"
+    exit 0
+fi
+echo "RESULT: UNEXPECTED (mpirun exit $RC)"
+rm -f "$LOG"
+exit 1

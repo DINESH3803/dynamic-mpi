@@ -31,6 +31,11 @@
 //       RendezvousFatalError on all ranks: YES -> MPI_Abort(42)
 //   MPI_Abort error code 42 = every check passed; 43 = some check failed.
 //
+//   Missing-rank scenario (ENDS THE JOB WITH MPI_Abort by design; >= 2 ranks):
+//       mpirun -np 3 ./build/rendezvous_steal_test --missing-rank
+//   After one STEAL transfer the last node rank never calls shutdown(); the
+//   others print "FATAL caught" and call MPI_Abort(42).
+//
 //   FAULT INJECTION IS CONFINED TO THIS TEST: it writes engine shared memory
 //   at offsets computed from the layout documented in chunk_task_engine.hpp
 //   and spmc_queue.hpp (table / record / queue-cell positions), after
@@ -91,6 +96,19 @@ unsigned long long sum_node(unsigned long long v, MPI_Comm comm) {
 
 void local_error(const char* test, const std::exception& e) {
     std::cerr << "[Rank " << g_rank << "] " << test << ": " << e.what() << "\n";
+}
+
+// True iff fn() throws exactly an E (or a subclass); any other outcome is false.
+template <typename E, typename F>
+bool throws(F fn) {
+    try {
+        fn();
+    } catch (const E&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
 }
 
 inline unsigned char pattern(std::uint64_t seed, std::uint64_t i) {
@@ -380,6 +398,55 @@ int run_fault(Env& e, const std::string& mode) {
     return code;
 }
 
+// ---------------------------------------------------------------------------
+// --missing-rank: after one completed STEAL transfer, the last node rank never
+// calls shutdown(); the others must get RendezvousFatalError (barrier
+// timeout) and abort. Teardown is unsafe by contract, so nothing is freed.
+// ---------------------------------------------------------------------------
+int run_missing_rank(Env& e) {
+    ChunkTaskConfig ec;
+    Trio t;
+    open_trio(t, e, ec, steal_config(e));
+    RendezvousLayer& rv = *t.rv;
+    bool ok = true;
+    try {
+        SendRequest s;
+        RecvRequest r;
+        e.fill(e.src(e.me, 0), 8192, 3000 + e.me);
+        e.prepare(e.dst(e.me, kGuard), 8192);
+        ok = rv.try_irecv(e.me, 40, e.dst(e.me, kGuard), 8192, r) == kPosted &&
+             rv.try_isend(e.me, 40, e.src(e.me, 0), 8192, s) == kPosted && rv.wait_send(s, nullptr, kWait) &&
+             rv.wait_recv(r, nullptr, kWait) && e.verify(e.dst(e.me, kGuard), 8192, 3000 + e.me);
+    } catch (const std::exception& ex) {
+        local_error("missing-rank warm-up", ex);
+        ok = false;
+    }
+    std::cout << "[Rank " << g_rank << "] missing-rank warm-up STEAL transfer " << (ok ? "OK" : "FAILED") << "\n";
+    std::cout.flush();
+    if (e.me == e.n - 1) {
+        std::cout << "[Rank " << g_rank << "] missing-rank scenario: NOT calling shutdown()\n";
+        std::cout.flush();
+        const double t0 = MPI_Wtime();
+        while (MPI_Wtime() - t0 < 60.0) {
+        }
+        MPI_Abort(MPI_COMM_WORLD, 4);   // fallback only; the others abort first
+        return 4;
+    }
+    try {
+        rv.shutdown(0.2, 1.0);
+        std::cout << "[Rank " << g_rank << "] ERROR: shutdown returned although a rank is missing\n";
+    } catch (const RendezvousFatalError& ex) {
+        std::cout << "[Rank " << g_rank << "] FATAL caught: " << std::string(ex.what()).substr(0, 120) << "...\n";
+        std::cout << "[Rank " << g_rank << "] is_fatal=" << rv.is_fatal() << "; calling MPI_Abort\n";
+        std::cout.flush();
+        MPI_Abort(MPI_COMM_WORLD, ok ? 42 : 43);
+    } catch (const std::exception& ex) {
+        std::cout << "[Rank " << g_rank << "] ERROR: wrong exception type: " << ex.what() << "\n";
+    }
+    MPI_Abort(MPI_COMM_WORLD, 6);
+    return 6;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -391,6 +458,13 @@ int main(int argc, char* argv[]) {
     int size = -1;
     MPI_Comm_rank(MPI_COMM_WORLD, &g_rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    const bool missing_rank_mode = (argc > 1 && std::string(argv[1]) == "--missing-rank");
+    if (missing_rank_mode && size < 2) {
+        if (g_rank == 0) std::cout << "[RendezvousLayer] --missing-rank needs >= 2 ranks; skipped\n";
+        MPI_Finalize();
+        return 0;
+    }
 
     bool all_ok = false;
     {
@@ -407,6 +481,9 @@ int main(int argc, char* argv[]) {
         e.n = region.node_size();
         if (argc > 1 && std::string(argv[1]).compare(0, 8, "--fault=") == 0) {
             return run_fault(e, std::string(argv[1]).substr(8));   // never returns normally
+        }
+        if (missing_rank_mode) {
+            return run_missing_rank(e);   // never returns normally
         }
         const int me = e.me;
         const int n = e.n;
@@ -776,6 +853,359 @@ int main(int argc, char* argv[]) {
             }
             report.record("7. Unmatched STEAL send -> RendezvousShutdownError on all ranks; 5 clean cycles, full teardown",
                           ok);
+        }
+
+        // ---------------------------------------------------------------------
+        // Test 8: Multiple workers. Only node rank 0 receives; it publishes the
+        // transfer (the engine step precedes publication in progress(), so it
+        // executes none of its own chunks) and then idles while every other
+        // rank runs progress(): all chunks must be executed by the helpers.
+        // ---------------------------------------------------------------------
+        {
+            bool ok = true;
+            Trio t;
+            open_trio(t, e, ec, steal_config(e));
+            RendezvousLayer& rv = *t.rv;
+            const int owner = 0;
+            const int sender = (n > 1) ? 1 : 0;
+            const std::size_t len = 128 * 1024;
+            const unsigned long long chunks = len / 1024;
+            SendRequest s;
+            RecvRequest r;
+            RecvStatus rs;
+            SendStatus ss;
+            try {
+                if (me == sender) {
+                    e.fill(e.src(me, 0), len, 800);
+                    ok = ok && rv.try_isend(owner, 20, e.src(me, 0), len, s) == kPosted;
+                }
+                if (me == owner) {
+                    e.prepare(e.dst(me, kGuard), len);
+                    ok = ok && rv.try_irecv(sender, 20, e.dst(me, kGuard), len, r) == kPosted;
+                }
+            } catch (const std::exception& ex) {
+                local_error("test 8 post", ex);
+                ok = false;
+            }
+            MPI_Barrier(nc);   // the RTS is queued
+            try {
+                if (me == owner) {
+                    const double t0 = MPI_Wtime();
+                    while (rv.steal_posted() == 0 && MPI_Wtime() - t0 < kWait) rv.progress();
+                    ok = ok && rv.steal_posted() == 1 && t.eng->chunks_executed_for(owner) == 0;
+                }
+            } catch (const std::exception& ex) {
+                local_error("test 8 publish", ex);
+                ok = false;
+            }
+            MPI_Barrier(nc);   // owner idles (no progress) until the next barrier
+            try {
+                if (me != owner) {
+                    const double t0 = MPI_Wtime();
+                    while (MPI_Wtime() - t0 < 1.0) rv.progress();
+                }
+                if (me == sender && sender != owner) ok = ok && !rv.test_send(s);   // no FIN while the owner idles
+            } catch (const std::exception& ex) {
+                local_error("test 8 helpers", ex);
+                ok = false;
+            }
+            MPI_Barrier(nc);
+            const unsigned long long by_owner = sum_node(me == owner ? t.eng->chunks_executed_for(owner) : 0, nc);
+            const unsigned long long before_completion = executed_for(*t.eng, owner, nc);
+            try {
+                if (me == owner) {
+                    ok = ok && rv.wait_recv(r, &rs, kWait) && rs.protocol == kProtoSteal && rs.error == kRvOk &&
+                         e.verify(e.dst(me, kGuard), len, 800);
+                    if (n > 1) ok = ok && rs.participants >= 1 && rs.participants <= static_cast<std::uint32_t>(n - 1);
+                    if (n == 1) ok = ok && rs.participants == 1;
+                }
+                if (me == sender) ok = ok && rv.wait_send(s, &ss, kWait) && ss.error == kRvOk;
+            } catch (const std::exception& ex) {
+                local_error("test 8 complete", ex);
+                ok = false;
+            }
+            MPI_Barrier(nc);
+            ok = (executed_for(*t.eng, owner, nc) == chunks) && ok;
+            if (n > 1) ok = ok && by_owner == 0 && before_completion == chunks;   // helpers did all the copying
+            ok = (close_trio(t) == 0) && ok;
+            report.record("8. Multiple workers: idle owner, helpers execute every chunk, popcount counts helpers only", ok);
+        }
+
+        // ---------------------------------------------------------------------
+        // Test 9: Large transfers with a non-multiple final chunk, two chunk sizes
+        // ---------------------------------------------------------------------
+        {
+            bool ok = true;
+            const std::size_t len = 200 * 1024 + 777;
+            const std::size_t chunk_sizes[2] = {1024, 3000};
+            for (int v = 0; v < 2; ++v) {
+                RendezvousConfig rc = steal_config(e);
+                rc.chunk_bytes = chunk_sizes[v];
+                const unsigned long long chunks = (len + chunk_sizes[v] - 1) / chunk_sizes[v];
+                Trio t;
+                open_trio(t, e, ec, rc);
+                try {
+                    SendRequest s;
+                    RecvRequest r;
+                    const std::uint64_t seed = 900 + static_cast<std::uint64_t>(v) * 64;
+                    e.fill(e.src(me, 0), len, seed + me);
+                    e.prepare(e.dst(me, kGuard), len);
+                    ok = ok && t.rv->try_irecv(src, 21, e.dst(me, kGuard), len, r) == kPosted &&
+                         t.rv->try_isend(dest, 21, e.src(me, 0), len, s) == kPosted && t.rv->wait_recv(r, nullptr, kWait) &&
+                         t.rv->wait_send(s, nullptr, kWait) && e.verify(e.dst(me, kGuard), len, seed + src);
+                } catch (const std::exception& ex) {
+                    local_error("test 9", ex);
+                    ok = false;
+                }
+                MPI_Barrier(nc);
+                for (int o = 0; o < n; ++o) ok = (executed_for(*t.eng, o, nc) == chunks) && ok;
+                ok = ok && t.eng->stale_handles() == 0 && t.eng->invalid_handles() == 0;
+                ok = (close_trio(t) == 0) && ok;
+            }
+            report.record("9. Large transfers (200 KiB + 777 B) with 1024 B and 3000 B chunks: exact data and chunk counts",
+                          ok);
+        }
+
+        // ---------------------------------------------------------------------
+        // Test 10: Engine queue saturation (queue_capacity = 16, 128 chunks).
+        // Publication cannot finish unless the owner executes at least
+        // 128 - 16 chunks while publishing (own-queue execution / inline copy).
+        // ---------------------------------------------------------------------
+        {
+            bool ok = true;
+            ChunkTaskConfig small_queue = ec;
+            small_queue.queue_capacity = 16;
+            Trio t;
+            open_trio(t, e, small_queue, steal_config(e));
+            RendezvousLayer& rv = *t.rv;
+            const std::size_t len = 128 * 1024;
+            const unsigned long long chunks = len / 1024;
+            SendRequest s;
+            RecvRequest r;
+            try {
+                e.fill(e.src(me, 0), len, 1000 + me);
+                e.prepare(e.dst(me, kGuard), len);
+                ok = ok && rv.try_irecv(me, 22, e.dst(me, kGuard), len, r) == kPosted &&
+                     rv.try_isend(me, 22, e.src(me, 0), len, s) == kPosted;
+                const double t0 = MPI_Wtime();
+                while (rv.steal_posted() == 0 && MPI_Wtime() - t0 < kWait) rv.progress();   // the publishing call
+                ok = ok && rv.steal_posted() == 1;
+            } catch (const std::exception& ex) {
+                local_error("test 10 publish", ex);
+                ok = false;
+            }
+            MPI_Barrier(nc);   // every rank has made exactly its publishing call(s)
+            for (int o = 0; o < n; ++o) {
+                ok = (executed_for(*t.eng, o, nc) >= chunks - small_queue.queue_capacity) && ok;
+            }
+            try {
+                ok = ok && rv.wait_recv(r, nullptr, kWait) && rv.wait_send(s, nullptr, kWait) &&
+                     e.verify(e.dst(me, kGuard), len, 1000 + me);
+            } catch (const std::exception& ex) {
+                local_error("test 10 complete", ex);
+                ok = false;
+            }
+            MPI_Barrier(nc);
+            for (int o = 0; o < n; ++o) ok = (executed_for(*t.eng, o, nc) == chunks) && ok;
+            const unsigned long long inline_total = sum_node(t.eng->chunks_executed_inline(), nc);
+            if (g_rank == 0) std::cout << "    (test 10: chunks copied inline because no queued task was poppable: "
+                                       << inline_total << ")\n";
+            ok = ok && t.eng->stale_handles() == 0 && t.eng->invalid_handles() == 0;
+            ok = (close_trio(t) == 0) && ok;
+            report.record("10. Queue saturation (16 slots, 128 chunks): owner executes >= 112 while publishing; exact data",
+                          ok);
+        }
+
+        // ---------------------------------------------------------------------
+        // Test 11: Stale request tokens after STEAL completion and reuse
+        // ---------------------------------------------------------------------
+        {
+            bool ok = true;
+            Trio t;
+            open_trio(t, e, ec, steal_config(e));
+            RendezvousLayer& rv = *t.rv;
+            try {
+                SendRequest s;
+                RecvRequest r;
+                e.fill(e.src(me, 0), 2048, 1100 + me);
+                e.prepare(e.dst(me, kGuard), 2048);
+                ok = ok && rv.try_irecv(me, 23, e.dst(me, kGuard), 2048, r) == kPosted;
+                RecvRequest forged_r = r;
+                forged_r.serial += 1;
+                SendRequest forged_s;
+                forged_s.index = 99999;
+                ok = ok && throws<std::logic_error>([&]() { rv.test_recv(forged_r); }) &&
+                     throws<std::logic_error>([&]() { rv.test_send(forged_s); });
+                ok = ok && rv.try_isend(me, 23, e.src(me, 0), 2048, s) == kPosted && rv.wait_send(s, nullptr, kWait) &&
+                     rv.wait_recv(r, nullptr, kWait) && e.verify(e.dst(me, kGuard), 2048, 1100 + me);
+                ok = ok && throws<std::logic_error>([&]() { rv.test_send(s); }) &&
+                     throws<std::logic_error>([&]() { rv.wait_send(s, nullptr, 1.0); }) &&
+                     throws<std::logic_error>([&]() { rv.test_recv(r); }) &&
+                     throws<std::logic_error>([&]() { rv.wait_recv(r, nullptr, 1.0); });
+                // The entries are reused by the next transfer; the old tokens stay stale.
+                SendRequest s2;
+                RecvRequest r2;
+                ok = ok && rv.try_irecv(me, 24, e.dst(me, kGuard), 2048, r2) == kPosted &&
+                     rv.try_isend(me, 24, e.src(me, 0), 2048, s2) == kPosted && s2.index == s.index &&
+                     r2.index == r.index && throws<std::logic_error>([&]() { rv.test_send(s); }) &&
+                     throws<std::logic_error>([&]() { rv.test_recv(r); }) && rv.wait_send(s2, nullptr, kWait) &&
+                     rv.wait_recv(r2, nullptr, kWait);
+            } catch (const std::exception& ex) {
+                local_error("test 11", ex);
+                ok = false;
+            }
+            MPI_Barrier(nc);
+            ok = (close_trio(t) == 0) && ok;
+            report.record("11. Stale tokens: wrong serial, bad index, consumed and reused entries all rejected", ok);
+        }
+
+        // ---------------------------------------------------------------------
+        // Test 12: Source-buffer lifetime under STEAL
+        // ---------------------------------------------------------------------
+        {
+            bool ok = true;
+            Trio t;
+            open_trio(t, e, ec, steal_config(e));
+            RendezvousLayer& rv = *t.rv;
+            const std::size_t len = 64 * 1024;
+            SendRequest s;
+            RecvRequest r;
+            try {
+                e.fill(e.src(me, 0), len, 1200 + me);
+                e.prepare(e.dst(me, kGuard), len);
+                ok = ok && rv.try_isend(dest, 25, e.src(me, 0), len, s) == kPosted;
+                for (int k = 0; k < 2000; ++k) {   // no receive posted anywhere: no FIN possible
+                    rv.progress();
+                    ok = ok && !rv.test_send(s);
+                }
+            } catch (const std::exception& ex) {
+                local_error("test 12a", ex);
+                ok = false;
+            }
+            MPI_Barrier(nc);
+            try {
+                ok = ok && rv.try_irecv(src, 25, e.dst(me, kGuard), len, r) == kPosted && rv.wait_send(s, nullptr, kWait);
+                e.fill(e.src(me, 0), len, 0xDEAD);   // reuse the source immediately after FIN
+                ok = ok && rv.wait_recv(r, nullptr, kWait);
+            } catch (const std::exception& ex) {
+                local_error("test 12b", ex);
+                ok = false;
+            }
+            MPI_Barrier(nc);
+            ok = ok && e.verify(e.dst(me, kGuard), len, 1200 + src);   // the original data, never the overwrite
+            ok = (close_trio(t) == 0) && ok;
+            report.record("12. Source lifetime: send incomplete until FIN; source overwritten right after FIN never leaks",
+                          ok);
+        }
+
+        // ---------------------------------------------------------------------
+        // Test 13: Staging-segment and reserved-layout enforcement (local checks)
+        // ---------------------------------------------------------------------
+        {
+            bool ok = true;
+            Trio t;
+            open_trio(t, e, ec, steal_config(e));
+            RendezvousLayer& rv = *t.rv;
+            try {
+                SendRequest s;
+                RecvRequest r;
+                ok = ok && throws<std::invalid_argument>([&]() { rv.try_isend(dest, 26, e.eng + 128, 64, s); }) &&
+                     throws<std::invalid_argument>([&]() { rv.try_irecv(src, 26, e.eng, 64, r); }) &&
+                     throws<std::invalid_argument>([&]() { rv.try_isend(dest, 26, e.chan + 64, 64, s); }) &&
+                     throws<std::invalid_argument>([&]() { rv.try_isend(dest, 26, e.slack + 128, 64, s); }) &&
+                     throws<std::invalid_argument>([&]() { rv.try_irecv(src, 26, e.slack + 128, 64, r); }) &&
+                     throws<std::invalid_argument>([&]() {
+                         rv.try_isend(dest, 26, e.src(me, kStride - 32), 64, s);   // straddles the segment end
+                     });
+                if (n > 1) {
+                    ok = ok && throws<std::invalid_argument>([&]() { rv.try_isend(dest, 26, e.src(dest, 0), 64, s); }) &&
+                         throws<std::invalid_argument>([&]() { rv.try_irecv(src, 26, e.dst(src, kGuard), 64, r); });
+                }
+                ok = ok && rv.active_sends() == 0 && rv.active_recvs() == 0 && t.ch->records_in_use() == 0 &&
+                     t.ch->messages_sent() == 0 && t.eng->in_flight() == 0;
+            } catch (const std::exception& ex) {
+                local_error("test 13", ex);
+                ok = false;
+            }
+            ok = (close_trio(t) == 0) && ok;
+            report.record("13. Buffers outside the caller's segment or inside channel/engine layouts rejected; nothing allocated",
+                          ok);
+        }
+
+        // ---------------------------------------------------------------------
+        // Test 14: Size mismatch under STEAL -> error-FIN; the pair continues
+        // ---------------------------------------------------------------------
+        {
+            bool ok = true;
+            Trio t;
+            open_trio(t, e, ec, steal_config(e));
+            RendezvousLayer& rv = *t.rv;
+            try {
+                SendRequest s;
+                RecvRequest r;
+                SendStatus ss;
+                RecvStatus rs;
+                e.fill(e.src(me, 0), 4000, 1400 + me);
+                e.prepare(e.dst(me, kGuard), 4096);
+                ok = ok && rv.try_irecv(src, 27, e.dst(me, kGuard), 4096, r) == kPosted &&
+                     rv.try_isend(dest, 27, e.src(me, 0), 4000, s) == kPosted && rv.wait_recv(r, &rs, kWait) &&
+                     rv.wait_send(s, &ss, kWait);
+                ok = ok && rs.error == kErrSizeMismatch && ss.error == kErrSizeMismatch && rv.steal_posted() == 0 &&
+                     e.untouched(e.dst(me, kGuard), 4096) && t.ch->records_in_use() == 0 && t.ch->outstanding(dest) == 0;
+                e.fill(e.src(me, 0), 4096, 1450 + me);
+                ok = ok && rv.try_irecv(src, 27, e.dst(me, kGuard), 4096, r) == kPosted &&
+                     rv.try_isend(dest, 27, e.src(me, 0), 4096, s) == kPosted && rv.wait_recv(r, &rs, kWait) &&
+                     rv.wait_send(s, &ss, kWait) && rs.error == kRvOk && rs.protocol == kProtoSteal &&
+                     e.verify(e.dst(me, kGuard), 4096, 1450 + src);
+            } catch (const std::exception& ex) {
+                local_error("test 14", ex);
+                ok = false;
+            }
+            MPI_Barrier(nc);
+            ok = (close_trio(t) == 0) && ok;
+            report.record("14. Size mismatch -> kErrSizeMismatch both sides, never published, dst untouched; pair continues",
+                          ok);
+        }
+
+        // ---------------------------------------------------------------------
+        // Test 15: Slot reuse at scale: 300 transfers through 4 engine slots.
+        // Each publication advances its slot's 64-bit generation by one.
+        // ---------------------------------------------------------------------
+        {
+            bool ok = true;
+            ChunkTaskConfig four = ec;
+            four.table_slots = 4;
+            Trio t;
+            open_trio(t, e, four, steal_config(e));
+            RendezvousLayer& rv = *t.rv;
+            const int kTransfers = 300;
+            try {
+                for (int i = 0; i < kTransfers && ok; ++i) {
+                    const std::size_t len = 1000 + static_cast<std::size_t>((i * 37) % 3000);
+                    const std::uint64_t seed = 20000 + static_cast<std::uint64_t>(i) * 64;
+                    SendRequest s;
+                    RecvRequest r;
+                    e.fill(e.src(me, 0), len, seed + me);
+                    e.prepare(e.dst(me, kGuard), len);
+                    ok = ok && rv.try_irecv(src, 28, e.dst(me, kGuard), len, r) == kPosted &&
+                         rv.try_isend(dest, 28, e.src(me, 0), len, s) == kPosted && rv.wait_recv(r, nullptr, kWait) &&
+                         rv.wait_send(s, nullptr, kWait) && e.verify(e.dst(me, kGuard), len, seed + src);
+                }
+                std::uint64_t generations = 0;
+                for (std::size_t slot = 0; slot < four.table_slots; ++slot) {
+                    generations += engine_record(e, four, me, slot).generation.load();
+                }
+                ok = ok && rv.steal_posted() == static_cast<std::uint64_t>(kTransfers) &&
+                     rv.steal_completed() == static_cast<std::uint64_t>(kTransfers) &&
+                     generations == static_cast<std::uint64_t>(kTransfers) && t.eng->stale_handles() == 0 &&
+                     t.eng->invalid_handles() == 0 && t.eng->in_flight() == 0;
+            } catch (const std::exception& ex) {
+                local_error("test 15", ex);
+                ok = false;
+            }
+            MPI_Barrier(nc);
+            ok = (close_trio(t) == 0) && ok;
+            report.record("15. 300 transfers through 4 engine slots: generations sum to 300, no stale/invalid handles", ok);
         }
 
         region.free();   // collective

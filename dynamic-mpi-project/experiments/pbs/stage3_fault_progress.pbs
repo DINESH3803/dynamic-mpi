@@ -1,0 +1,59 @@
+#!/bin/bash
+#PBS -N stage3_fault_progress
+#PBS -q workq
+#PBS -l nodes=1:ppn=4
+#PBS -l walltime=00:05:00
+#PBS -j oe
+
+# ============================================================
+# Stage 3 STEAL fault-injection scenario --fault=progress (real MPI).
+# The test ENDS THE JOB WITH MPI_Abort BY DESIGN:
+#   MPI_Abort(42) = every check passed (fault detected, no unsafe
+#   FIN, source intact, records/credits held, RendezvousFatalError
+#   on every rank); MPI_Abort(43) = some check failed.
+# This job classifies the run:
+#   EXPECTED FATAL PATH = rank-0 summary "... PASS; ... YES ->
+#   MPI_Abort(42)" AND mpirun exit code != 0   -> job exit 0
+#   anything else = UNEXPECTED                 -> job exit 1
+# The full test output is printed unfiltered.
+# ============================================================
+
+BIN=/home/student4/BT2024199/stage3_build
+MODE=progress
+
+echo "========== STAGE 3 STEAL FAULT SCENARIO: --fault=$MODE =========="
+date
+echo "Job ID: ${PBS_JOBID:-unknown}"
+echo "Allocated hosts:"
+sort "$PBS_NODEFILE" | uniq -c
+
+module load intel-2018 || { echo "ERROR: module load intel-2018 failed"; exit 2; }
+[ -x "$BIN/rendezvous_steal_test" ] || { echo "ERROR: $BIN/rendezvous_steal_test missing"; exit 2; }
+
+LOG=$(mktemp /tmp/stage3_fault_XXXXXX) || exit 2
+echo "========== FULL TEST OUTPUT =========="
+mpirun -np 4 -ppn 4 -f "$PBS_NODEFILE" "$BIN/rendezvous_steal_test" --fault="$MODE" > "$LOG" 2>&1
+RC=$?
+cat "$LOG"
+
+echo
+echo "========== DIAGNOSTICS =========="
+echo "mpirun exit code: $RC"
+echo "Ranks reporting an engine fault:"
+grep -o "node rank [0-9]*: ENGINE FAULT in [A-Za-z:_ ()]*" "$LOG" | sort -u || true
+echo "Rank-0 summary:"
+grep "\[FAULT $MODE\]" "$LOG" || echo "  (none)"
+echo "Fatal shutdown diagnostic:"
+grep -m1 "collective shutdown failed" "$LOG" | cut -c1-300 || echo "  (none)"
+echo "MPI_Abort messages:"
+grep -i "MPI_Abort" "$LOG" || echo "  (none)"
+
+if grep -q "pre-shutdown checks on all ranks: PASS; RendezvousFatalError on all ranks: YES -> MPI_Abort(42)" "$LOG" \
+   && [ "$RC" -ne 0 ]; then
+    echo "RESULT: EXPECTED FATAL PATH (MPI_Abort 42, mpirun exit $RC)"
+    rm -f "$LOG"
+    exit 0
+fi
+echo "RESULT: UNEXPECTED (see output above; mpirun exit $RC)"
+rm -f "$LOG"
+exit 1

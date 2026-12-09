@@ -1,0 +1,46 @@
+#!/bin/bash
+#PBS -N stage3_steal_1node
+#PBS -q workq
+#PBS -l nodes=1:ppn=20
+#PBS -l walltime=00:20:00
+#PBS -j oe
+
+# ============================================================
+# Stage 3 STEAL: single-node sweep of the 15-check suite.
+#   mpirun -np N rendezvous_steal_test, N = 1 2 3 4 8 16 20
+# Binaries are prebuilt (login node, intel-2018) in BIN; this
+# job only runs them. Job bodies are executed by /bin/sh through
+# the qsub wrapper, so the script uses POSIX sh syntax only.
+# ============================================================
+
+BIN=/home/student4/BT2024199/stage3_build
+
+echo "========== STAGE 3 STEAL: SINGLE-NODE SWEEP =========="
+date
+echo "Job ID: ${PBS_JOBID:-unknown}"
+echo "Allocated hosts:"
+sort "$PBS_NODEFILE" | uniq -c
+
+module load intel-2018 || { echo "ERROR: module load intel-2018 failed"; exit 1; }
+echo "mpirun: $(command -v mpirun)"
+[ -x "$BIN/rendezvous_steal_test" ] || { echo "ERROR: $BIN/rendezvous_steal_test missing"; exit 2; }
+
+FAILED=""
+for N in 1 2 3 4 8 16 20; do
+    echo
+    echo "========== rendezvous_steal_test np=$N =========="
+    mpirun -np "$N" -ppn "$N" -f "$PBS_NODEFILE" "$BIN/rendezvous_steal_test"
+    RC=$?
+    echo "========== np=$N EXIT CODE: $RC =========="
+    [ "$RC" -ne 0 ] && FAILED="$FAILED $N"
+done
+
+echo
+echo "========== SUMMARY =========="
+date
+if [ -n "$FAILED" ]; then
+    echo "FAILED rank counts:$FAILED"
+    exit 1
+fi
+echo "ALL SINGLE-NODE STEAL RUNS PASSED (np = 1 2 3 4 8 16 20)"
+exit 0
