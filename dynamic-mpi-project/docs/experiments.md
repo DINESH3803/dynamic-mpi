@@ -1,8 +1,8 @@
 # Experiments: Methodology, Verification Records and Results
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-09
 
-**Current state:** functional verification of the baseline and of the intra-node protocol components is recorded below (§5, §6). **No performance experiment has been run yet; the paper's performance results have not been reproduced.** The methodology, matrix and metrics in §1–§4 are the plan for those experiments.
+**Current state:** functional verification of the baseline and of the intra-node protocol components is recorded below (§5, §6, §6a). Stage 3 STEAL (15-check suite, fault scenarios, missing-rank) was verified with real Intel MPI on 2026-12-09 (§6a). **No performance experiment has been run yet; the paper's performance results have not been reproduced.** The methodology, matrix and metrics in §1–§4 are the plan for those experiments.
 
 ---
 
@@ -88,7 +88,9 @@ All are built by the Makefile (`make <target>`, output in `build/`). Check count
 | `chunk_task_engine_test` | ChunkTaskEngine | 9 | 1–4, one node |
 | `control_channel_test` | ControlChannel | 10 | 1, 2, 3, 4, 8 |
 | `rendezvous_layer_test` | Stage 2 GET | 16 | 1, 2, 3, 4, 8, 16; plus `--missing-rank` (aborts by design) |
-| `rendezvous_steal_test` | Stage 3 STEAL | 7 | 1, 2, 3, 4, 8, 16; plus `--fault=progress\|test\|partial\|inflight` (each ends in `MPI_Abort(42)` on success) |
+| `rendezvous_steal_test` | Stage 3 STEAL | 15 (7 until 2026-12-09) | 1, 2, 3, 4, 8, 16; plus `--fault=progress\|test\|partial\|inflight` and `--missing-rank` (each ends in `MPI_Abort(42)` on success, `43` if a check failed) |
+
+The STEAL suite was expanded from 7 to 15 checks on 2026-12-09 (no production-code change). Checks 1–7 are unchanged; the new checks are: 8 multiple workers (idle owner, helpers execute every chunk), 9 large transfers (200 KiB + 777 B, 1024 B and 3000 B chunks), 10 engine-queue saturation (16 slots, 128 chunks: owner executes ≥ 112 while publishing), 11 stale request tokens, 12 source-buffer lifetime, 13 staging-segment and reserved-layout enforcement, 14 size-mismatch error-FIN, 15 slot reuse (300 transfers through 4 engine slots; generations sum to 300). The engine's truly inline copy path (`chunks_executed_inline`) is reported by check 10 but **not asserted**: it requires every queued task to be claimed but unfinished, and it has not been triggered in any run so far.
 
 ### 5.2 Local tests (development machine)
 
@@ -98,8 +100,10 @@ Run under WSL (Ubuntu, g++) against a **fork-based MPI emulation stub** (single 
 |---|---|---|
 | `control_channel_test` | 1, 2, 3, 4, 8, 16 (repeated) | All pass |
 | `rendezvous_layer_test` | 1, 2, 3, 4, 8, 16 (10 runs each) + missing-rank | All pass |
-| `rendezvous_steal_test` | 1, 2, 3, 4, 8, 16 (10 runs each) | All pass |
+| `rendezvous_steal_test` (7-check suite, 2026-11-25) | 1, 2, 3, 4, 8, 16 (10 runs each) | All pass |
+| `rendezvous_steal_test` (15-check suite, 2026-12-09) | 1, 2, 3, 4, 8, 16 (10 runs each) | All pass |
 | `rendezvous_steal_test --fault=*` | 1, 2, 4, 8, 16 | All four scenarios reach `RendezvousFatalError` on every rank and `MPI_Abort(42)` |
+| `rendezvous_steal_test --missing-rank` (2026-12-09) | 2, 3, 4 (1: skipped by design) | `RendezvousFatalError` on the remaining ranks, `MPI_Abort(42)` |
 | ShmRegion / SPSC / SPMC / MPSC / ChunkTaskEngine suites | 1, 2, 4 (regression) | All pass |
 
 ### 5.3 Single-node cluster tests
@@ -109,8 +113,11 @@ Run under WSL (Ubuntu, g++) against a **fork-based MPI emulation stub** (single 
 | 2026-11-18 | `baseline` (Tasks 1–5 verification) | 1, 2, 3, 4 | Pass | `PROJECT_TASKS.md` progress log |
 | Week 2 | ShmRegion, SPSC, SPMC, MPSC, ChunkTaskEngine suites | not recorded | Reported passing | Not archived |
 | Week 2 | `rendezvous_layer_test` (Stage 2 GET) | 1, 2, 3, 4, 8, 16, 20 | Reported passing (16 checks) | Not archived |
-| — | `rendezvous_steal_test` (Stage 3 STEAL) | — | **No single-node cluster run recorded** | — |
-| — | `rendezvous_steal_test --fault=*` | — | **Not yet run on the cluster** | — |
+| **2026-12-09** | `rendezvous_steal_test` (15 checks) | 1, 2, 3, 4, 8, 16, 20 | **15/15 at every count, exit 0** | Job `35395` (§6a) |
+| **2026-12-09** | `rendezvous_steal_test --fault=progress\|test\|partial\|inflight` | 4 each | **Expected fatal path in all four; `mpirun` exit 42** | Jobs `35397`–`35400` (§6a) |
+| **2026-12-09** | `rendezvous_steal_test --missing-rank` | 3 | **Expected fatal path; `mpirun` exit 42** | Job `35401` (§6a) |
+| **2026-12-09** | `rendezvous_layer_test` (GET, 16 checks), `control_channel_test` (10) | 1, 2, 3, 4, 8, 16, 20 | All pass, exit 0 | Job `35396` (§6a) |
+| **2026-12-09** | ShmRegion, SPSC, SPMC, MPSC, ChunkTaskEngine suites | 1, 2, 3, 4 | All pass, exit 0 | Job `35396` (§6a) |
 | — | `baseline` Parts B/C (Jacobi loop, serial reference) | — | **No cluster run recorded** | — |
 
 ### 5.4 Two-node cluster tests
@@ -119,11 +126,14 @@ Run under WSL (Ubuntu, g++) against a **fork-based MPI emulation stub** (single 
 |---|---|---|---|---|---|
 | 2026-11-25 | not recorded | `control_channel_test` | 8 ranks, 4 per node | Reported passing (commit `d03584c`) | `control_channel_2node.pbs` |
 | Week 2 | not recorded | `rendezvous_layer_test` | 8 ranks, 4 per node | Reported passing | `rendezvous_two_node.pbs` |
-| **2026-11-26** | **`32197.master.local`** | `rendezvous_steal_test`, `rendezvous_layer_test` | 2 nodes × 4 ranks | **STEAL 7/7, GET 16/16, both exit 0** | `rendezvous_steal_2node.pbs` (see §6) |
+| **2026-11-26** | **`32197.master.local`** | `rendezvous_steal_test` (7-check suite), `rendezvous_layer_test` | 2 nodes × 4 ranks | **STEAL 7/7, GET 16/16, both exit 0** (historical) | `rendezvous_steal_2node.pbs` (see §6) |
+| **2026-12-09** | **`35394.master.local`** | `rendezvous_steal_test` (15-check suite), `rendezvous_layer_test` | compute00 × 4 + compute01 × 4 | **STEAL 15/15, GET 16/16, both exit 0** | `rendezvous_steal_2node.pbs` (see §6a) |
 
 ---
 
-## 6. Experiment Record: Two-Node GET/STEAL Verification (PBS job 32197)
+## 6. Experiment Record: Two-Node GET/STEAL Verification (PBS job 32197) — historical, 7-check suite
+
+This is the first two-node verification of Stage 3. It ran the **original 7-check STEAL suite**; the expanded 15-check suite was verified later (§6a). The record is kept unchanged as historical evidence.
 
 | Field | Value |
 |---|---|
@@ -154,7 +164,50 @@ mpirun -np 8 -ppn 4 -f "$PBS_NODEFILE" "$BUILD_DIR/rendezvous_layer_test"
 
 **Scientific limitation.** ControlChannel, ChunkTaskEngine and RendezvousLayer use node-local communicators and a node-local shared-memory arena. This job verified **two independent node-local STEAL (and GET) executions running concurrently inside one two-node allocation**. It does **not** demonstrate cross-node task stealing, and no data moved between the two nodes through the rendezvous layer.
 
-**Not covered by this job:** the STEAL fault scenarios (`--fault=*`), the GET `--missing-rank` scenario, process counts other than 8, and any timing.
+**Not covered by this job:** the STEAL fault scenarios (`--fault=*`), the GET `--missing-rank` scenario, process counts other than 8, and any timing. *(The STEAL fault scenarios, a STEAL missing-rank scenario and single-node process counts 1–20 were covered on 2026-12-09, §6a.)*
+
+---
+
+## 6a. Experiment Record: Stage 3 Real-MPI Verification of the 15-Check Suite (PBS jobs 35394–35401)
+
+| Field | Value |
+|---|---|
+| Date | 2026-12-09 |
+| Source state | Commit `6d3cfbd` plus the expanded `apps/rendezvous_steal_test.cpp` (MD5 `1d7bf41fc9d3ab8520fb6bcd74f7b48d`, identical on the cluster and locally); the corrected `rendezvous_steal_2node.pbs`; new scripts in `experiments/pbs/`. No production-code change. |
+| Toolchain | `module load intel-2018`: Intel MPI Library 2018 Update 2, `mpicxx` = `mpigxx` wrapping GCC 4.8.5 20150623; `-std=c++11 -O3 -Wall -Wextra -pedantic`; no compiler warnings |
+| Build | Jobs 35395–35401: binaries compiled once on the login node (`master.local`, compile only) into `/home/student4/BT2024199/stage3_build`; the jobs only run them. Job 35394: clean build inside the job into `/home/student4/.pbs_route/output/dynamic_mpi_build` (as for job 32197). |
+| Submission | Through the `qsub` wrapper (jobs run as `student3`); outputs in `/home/student4/.pbs_route/output/` (not stored in the repository) |
+
+| Job | Script | Allocation | Run | Result | Output file |
+|---|---|---|---|---|---|
+| `35394` | `rendezvous_steal_2node.pbs` | compute00 × 4, compute01 × 4 (8 ranks) | STEAL + GET, `-np 8 -ppn 4` | **STEAL 15/15, GET 16/16, both exit 0; "TWO-NODE VERIFICATION PASSED"** | `student4_20261209_180207_809272546.out` |
+| `35395` | `experiments/pbs/stage3_steal_1node.pbs` | compute00 × 20 | STEAL, np = 1, 2, 3, 4, 8, 16, 20 | **15 PASS / 0 FAIL and exit 0 at every count** | `student4_20261209_180208_137335753.out` |
+| `35396` | `experiments/pbs/stage3_regression_1node.pbs` | compute02 × 20 | GET and ControlChannel at np = 1–20; ShmRegion/SPSC/SPMC/MPSC/ChunkTaskEngine at np = 1–4 | **All pass, exit 0** (GET 16, ControlChannel 10, ShmRegion 12, SPSC 10, SPMC 11, MPSC 12, ChunkTaskEngine 9 checks) | `student4_20261209_180208_410259126.out` |
+| `35397` | `experiments/pbs/stage3_fault_progress.pbs` | compute00 × 4 | `--fault=progress` | Expected fatal path | `student4_20261209_180208_679720253.out` |
+| `35398` | `experiments/pbs/stage3_fault_test.pbs` | compute00 × 4 | `--fault=test` | Expected fatal path | `student4_20261209_180208_952052552.out` |
+| `35399` | `experiments/pbs/stage3_fault_partial.pbs` | compute00 × 4 | `--fault=partial` | Expected fatal path | `student4_20261209_180209_222834934.out` |
+| `35400` | `experiments/pbs/stage3_fault_inflight.pbs` | compute00 × 4 | `--fault=inflight` | Expected fatal path | `student4_20261209_180209_497179468.out` |
+| `35401` | `experiments/pbs/stage3_missing_rank.pbs` | compute01 × 3 | `--missing-rank` | Expected fatal path | `student4_20261209_180209_763319624.out` |
+
+**Fault scenarios (4 ranks each).** A job counts as the expected fatal path only if rank 0 prints `pre-shutdown checks on all ranks: PASS; RendezvousFatalError on all ranks: YES -> MPI_Abort(42)` and `mpirun` exits nonzero.
+
+| Mode | Engine fault detected by | Fatal shutdown diagnostic (rank 0) | MPI_Abort | `mpirun` exit |
+|---|---|---|---|---|
+| `progress` | node ranks 0–3: `ENGINE FAULT in ChunkTaskEngine::progress` (`ShmRegion: byte range … outside the arena`) | collective shutdown failed with 4 engine transfers in flight, engine FAULTED | `MPI_Abort(MPI_COMM_WORLD, 42)`, processes 0–3 | 42 |
+| `test` | node ranks 0–3: `ENGINE FAULT in ChunkTaskEngine::test_transfer` (completion counter exceeds chunk count) | 4 transfers in flight, engine FAULTED | processes 0–3, code 42 | 42 |
+| `partial` | node ranks 0–3: `ENGINE FAULT in ChunkTaskEngine::try_post_transfer (after publication)` (`SpmcQueue: corrupted cell sequence`) | 4 transfers in flight, engine FAULTED | processes 0–3, code 42 | 42 |
+| `inflight` | none (no fault injected; rank 0 leaves one direct engine transfer in flight) | 1 transfer in flight, engine healthy | processes 0–2 printed, code 42 | 42 |
+
+In every mode the per-rank pre-shutdown checks passed on all ranks: no successful FIN for the affected transfer, the send still incomplete, the source buffer intact, and the sender record and credit still held (`records_in_use() == 1`, `outstanding() == 1`). In the `partial` log, rank 0's fault line is interleaved with rank 1's on stderr; it is present.
+
+**Missing-rank scenario (3 ranks).** All three warm-up STEAL transfers completed; node rank 2 printed `NOT calling shutdown()`; node ranks 0 and 1 printed `FATAL caught: … shutdown barrier timed out after 1.4 s …` and `is_fatal=1; calling MPI_Abort`; `MPI_Abort(MPI_COMM_WORLD, 42)` was reported for processes 0 and 1; `mpirun` exited 42. No "shutdown returned" or "wrong exception" message appeared, i.e. no teardown was attempted after the fatal error.
+
+**Observations.**
+- **Expected stderr diagnostics** come from the deliberate negative tests: `engine refused a STEAL transfer before publication` (STEAL check 6), `ControlChannel … 1 allocated record` (STEAL check 7, unmatched send), `sequence-integrity fault` and `completed request(s) were never tested` (GET checks 14–15).
+- **Clock skew:** job 35394's in-job build printed `make: Warning: File 'apps/rendezvous_steal_test.cpp' has modification time 2138 s in the future` / `Clock skew detected`. The job runs `make clean` first, so every object was rebuilt; the clock difference between the nodes and the file server is not fixed.
+- **Inline copy path:** check 10 reported `chunks copied inline … : 0` at every rank count; the path remains unexercised.
+
+**Scientific limitation.** As for job 32197, the two-node job verifies **two independent node-local executions**; it does not demonstrate cross-node task stealing.
 
 ---
 

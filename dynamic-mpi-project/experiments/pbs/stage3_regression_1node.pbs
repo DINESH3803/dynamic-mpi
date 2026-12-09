@@ -1,0 +1,52 @@
+#!/bin/bash
+#PBS -N stage3_regression_1node
+#PBS -q workq
+#PBS -l nodes=1:ppn=20
+#PBS -l walltime=00:25:00
+#PBS -j oe
+
+# ============================================================
+# Regression on one node (real MPI), prebuilt binaries:
+#   rendezvous_layer_test (Stage 2 GET) np = 1 2 3 4 8 16 20
+#   control_channel_test                np = 1 2 3 4 8 16 20
+#   shm_region / spsc / spmc / mpsc / chunk_task_engine
+#                                       np = 1 2 3 4
+# Test expectations are unchanged; a run passes iff exit 0.
+# ============================================================
+
+BIN=/home/student4/BT2024199/stage3_build
+
+echo "========== STAGE 3 REGRESSION: SINGLE NODE =========="
+date
+echo "Job ID: ${PBS_JOBID:-unknown}"
+echo "Allocated hosts:"
+sort "$PBS_NODEFILE" | uniq -c
+
+module load intel-2018 || { echo "ERROR: module load intel-2018 failed"; exit 1; }
+echo "mpirun: $(command -v mpirun)"
+
+FAILED=""
+run() {   # $1 = test binary, $2 = rank count
+    echo
+    echo "========== $1 np=$2 =========="
+    mpirun -np "$2" -ppn "$2" -f "$PBS_NODEFILE" "$BIN/$1"
+    RC=$?
+    echo "========== $1 np=$2 EXIT CODE: $RC =========="
+    [ "$RC" -ne 0 ] && FAILED="$FAILED $1:np=$2"
+}
+
+for N in 1 2 3 4 8 16 20; do run rendezvous_layer_test "$N"; done
+for N in 1 2 3 4 8 16 20; do run control_channel_test "$N"; done
+for T in shm_region_test spsc_queue_test spmc_queue_test mpsc_queue_test chunk_task_engine_test; do
+    for N in 1 2 3 4; do run "$T" "$N"; done
+done
+
+echo
+echo "========== SUMMARY =========="
+date
+if [ -n "$FAILED" ]; then
+    echo "FAILED:$FAILED"
+    exit 1
+fi
+echo "ALL REGRESSION RUNS PASSED"
+exit 0

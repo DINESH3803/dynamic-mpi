@@ -174,8 +174,9 @@ Before resubmitting, check the first lines of `rendezvous_steal_2node.pbs`: the 
 
 - **Local (development machine, MPI emulation stub):** all suites pass with 1–16 ranks, including the abort scenarios.
 - **Cluster, single node:** baseline Tasks 1–5 (1–4 ranks); Week 2 module suites (reported); Stage 2 GET (1–20 ranks).
-- **Cluster, two nodes:** ControlChannel; Stage 2 GET; **PBS job 32197 (2026-11-26): STEAL 7/7 and GET 16/16 on 2 nodes × 4 ranks.** These runs verify independent node-local executions; they do **not** demonstrate cross-node task stealing.
-- **Not yet run on the cluster:** STEAL fault scenarios, STEAL single-node process sweep, baseline Jacobi loop / serial-reference check.
+- **Cluster, two nodes:** ControlChannel; Stage 2 GET; **PBS job 32197 (2026-11-26, historical 7-check suite): STEAL 7/7 and GET 16/16 on 2 nodes × 4 ranks; job 35394 (2026-12-09, 15-check suite): STEAL 15/15 and GET 16/16.** These runs verify independent node-local executions; they do **not** demonstrate cross-node task stealing.
+- **Real Intel MPI, 2026-12-09 (jobs 35394–35401):** the expanded 15-check STEAL suite passed at 1, 2, 3, 4, 8, 16, 20 ranks on one node and on 2 nodes × 4 ranks; all four `--fault=` scenarios and `--missing-rank` took the expected fatal path (`MPI_Abort(42)`); GET, ControlChannel and module regressions passed. Scripts: `rendezvous_steal_2node.pbs`, `experiments/pbs/`.
+- **Not yet run on the cluster:** baseline Jacobi loop / serial-reference check. The engine's inline copy fallback has not been triggered in any run.
 - **Performance:** no measurements yet.
 
 Records and commands: `docs/experiments.md` §5–§6.

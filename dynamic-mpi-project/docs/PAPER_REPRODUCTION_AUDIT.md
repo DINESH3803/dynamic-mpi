@@ -37,6 +37,7 @@ Cluster evidence used below:
 | C3 | ControlChannel two-node run, `control_channel_2node.pbs` (8 ranks, 4 per node), commit `d03584c` | Script only; output not archived |
 | C4 | Stage 2 GET (`rendezvous_layer_test`): single node 1/2/3/4/8/16/20 ranks, two-node 8-rank PBS run (`rendezvous_two_node.pbs`), missing-rank shutdown scenario — reported by the project team | Scripts only; outputs not archived |
 | C5 | **PBS job `32197.master.local`, 2026-11-26:** two nodes, 8 ranks; STEAL 7/7 and GET 16/16, both exit 0 (see `docs/experiments.md` §6) | Script `rendezvous_steal_2node.pbs`; output file `student4_20261126_004834_482512647.out` not in repository |
+| C6 | **PBS jobs `35394`–`35401`, 2026-12-09 (real Intel MPI):** 15-check STEAL suite 15/15 on one node at 1/2/3/4/8/16/20 ranks and on 2 nodes × 4 ranks (GET 16/16); four `--fault=` scenarios and `--missing-rank` took the expected fatal path (`MPI_Abort(42)`); GET, ControlChannel and module regressions passed (see `docs/experiments.md` §6a) | Scripts `rendezvous_steal_2node.pbs`, `experiments/pbs/`; outputs in `/home/student4/.pbs_route/output/` on the cluster |
 
 ## 2. Mechanism audit
 
@@ -51,7 +52,7 @@ Status values: **Implemented**, **Partially implemented** (deviation or missing 
 | CTS message | Receiver sends CTS for the cooperative protocol; sender waits for CTS [S11] | — | — | — | Not implemented (CTS is a reserved op type; the layer counts a received CTS as a protocol error) | Depends on the COOP decision |
 | GET protocol | popcount = 1: receiver copies the whole message, then sends FIN [S11] | `src/rendezvous_layer.cpp` (forced `kProtoGet`) | `rendezvous_layer_test` (16 checks) | C4, C5 | Implemented as a **forced** protocol; not selected by popcount | Selection logic (see below) |
 | COOP protocol | popcount = 2: receiver sends CTS and both sides `memcpy` [S11] | — (`kProtoCoop` value reserved; rejected with `std::invalid_argument`) | — | — | Not implemented | Split rule and completion protocol are not given in the slides; needs the full paper |
-| Generic work-stealing protocol | Otherwise: chunks are enqueued and stolen by other processes [S11] | `src/rendezvous_layer.cpp` (STEAL path), `src/chunk_task_engine.cpp` | `rendezvous_steal_test` (7 checks + 4 fault scenarios), `chunk_task_engine_test` (9 checks) | C5 (main suite only), C2 (engine) | Implemented as a **forced** protocol (receiver-owned transfers) | Fault scenarios not yet run on the cluster |
+| Generic work-stealing protocol | Otherwise: chunks are enqueued and stolen by other processes [S11] | `src/rendezvous_layer.cpp` (STEAL path), `src/chunk_task_engine.cpp` | `rendezvous_steal_test` (15 checks since 2026-12-09, originally 7; + 4 fault scenarios + `--missing-rank`), `chunk_task_engine_test` (9 checks) | C5 (historical 7-check suite), C6 (15-check suite, fault and missing-rank scenarios), C2 (engine) | Implemented as a **forced** protocol (receiver-owned transfers) | Inline copy fallback not yet triggered by any run |
 | Dynamic protocol selection | Protocol chosen from the popcount of completion bits of the previous transfer with that peer [S11] | — (`include/dynamic_protocol.hpp` / `src/dynamic_protocol.cpp` are a skeleton) | — | — | Not implemented | Per-peer estimator + selection; deferred until protocols are verified |
 | Chunk sizing | ~1024-byte chunks in the first iteration; later iterations derive the number of chunks from popcount [S11] | `RendezvousConfig::chunk_bytes` (default 1024), `ChunkTaskEngine` chunking | `rendezvous_steal_test` (65-chunk transfer, short last chunk) | C5 | Partially implemented: fixed chunk size only; no iteration-based or popcount-based sizing | Popcount-to-chunk function (not given in slides) |
 | SPMC work-stealing queues, N for N processes | One SPMC queue per process; producer keeps writing, consumers catch up [S10] | `include/spmc_queue.hpp`, `src/spmc_queue.cpp`, `src/chunk_task_engine.cpp` | `spmc_queue_test` (11 checks), `chunk_task_engine_test` | C2 | Implemented (bounded queue with explicit back-pressure: a full queue makes the owner run tasks itself) | — |
@@ -81,7 +82,7 @@ These exist for correctness or robustness and are **not** paper mechanisms: cred
 | ChunkTaskEngine | Yes | `chunk_task_engine_test` | Yes | Reported (C2) | No | No |
 | ControlChannel | Yes | `control_channel_test` | Yes, 1–16 ranks | Two-node (C3) | No | No |
 | GET (Stage 2) | Yes (forced) | `rendezvous_layer_test` | Yes, 1–16 ranks + missing-rank | Single node 1–20 ranks, two-node 8 ranks (C4, C5) | No | No |
-| STEAL (Stage 3) | Yes (forced) | `rendezvous_steal_test` | Yes, 1–16 ranks + 4 fault scenarios | Two-node 8 ranks, main suite only (C5); single-node cluster run not recorded | No | No |
+| STEAL (Stage 3) | Yes (forced) | `rendezvous_steal_test` (15 checks) | Yes, 1–16 ranks + 4 fault scenarios + missing-rank | Single node 1–20 ranks and two nodes × 4 ranks, fault and missing-rank scenarios (C6, 2026-12-09); historical 7-check two-node run (C5) | No | No |
 | COOP | No | — | — | — | — | — |
 | Dynamic selection | No | — | — | — | — | — |
 | Library-managed buffers / overlap | No | — | — | — | — | — |

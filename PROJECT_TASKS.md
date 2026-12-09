@@ -22,7 +22,7 @@
 
 ---
 
-# Current project status (2026-11-26)
+# Current project status (2026-12-09)
 
 This is the single status summary for the project; `README.md` and the `docs/` files refer here. Mechanism-level detail: `docs/PAPER_REPRODUCTION_AUDIT.md`. Test records: `docs/experiments.md`.
 
@@ -34,9 +34,10 @@ This is the single status summary for the project; `README.md` and the `docs/` f
 - `ChunkTaskEngine` (chunked-copy work stealing over per-rank SPMC queues).
 - `ControlChannel` (N² SPSC control transport, rendezvous records, credits).
 - Stage 2 GET implementation and regression suite (`rendezvous_layer_test`, 16 checks).
-- Stage 3 STEAL implementation and suite (`rendezvous_steal_test`, 7 checks + 4 fault scenarios).
-- Single-node verification: all module suites on the development machine (MPI emulation stub, 1–16 ranks); on the cluster, Tasks 1–5 (1–4 ranks), the Week 2 module suites (reported, counts not recorded) and Stage 2 GET (1–20 ranks).
-- Two-node PBS verification of GET and STEAL (job `32197.master.local`, 2 nodes × 4 ranks: STEAL 7/7, GET 16/16).
+- Stage 3 STEAL implementation and suite (`rendezvous_steal_test`: 15 checks since 2026-12-09, originally 7; plus 4 `--fault=` scenarios and `--missing-rank`).
+- Single-node verification: all module suites on the development machine (MPI emulation stub, 1–16 ranks); on the cluster with real Intel MPI, Tasks 1–5 (1–4 ranks, 2026-11-18) and, on 2026-12-09, STEAL 15/15 and GET 16/16 at 1, 2, 3, 4, 8, 16, 20 ranks, ControlChannel at 1–20 ranks, and the ShmRegion / SPSC / SPMC / MPSC / ChunkTaskEngine suites at 1–4 ranks (jobs 35395, 35396).
+- Stage 3 fatal-path verification with real Intel MPI (2026-12-09): all four fault scenarios and the missing-rank scenario took the expected fatal path (`MPI_Abort(42)`, jobs 35397–35401).
+- Two-node PBS verification of GET and STEAL: job `32197.master.local` (2026-11-26, historical 7-check suite: STEAL 7/7, GET 16/16) and job `35394.master.local` (2026-12-09, 15-check suite: STEAL 15/15, GET 16/16), both 2 nodes × 4 ranks.
 
 **PENDING OR REQUIRING AUDIT**
 - Full paper mechanism audit against the complete IEEE paper (only the MUG'25 slide deck is available; audit is provisional).
@@ -49,9 +50,9 @@ This is the single status summary for the project; `README.md` and the `docs/` f
 
 **Validation gaps in completed work**
 - No cluster run recorded for baseline Parts B/C (distributed Jacobi loop, serial-reference comparison).
-- Stage 3 STEAL: no single-node cluster run recorded; fault scenarios (`--fault=*`) not yet run on the cluster.
+- Stage 3 STEAL: the engine's inline copy fallback has not been triggered by any run (local or cluster); check 10 reports it but cannot force it.
 - Two-node runs verify **independent node-local executions**; they do not demonstrate cross-node task stealing.
-- Cluster outputs other than job 32197 are reported but not archived in the repository.
+- PBS outputs are kept in `/home/student4/.pbs_route/output/` on the cluster, not in the repository; Week 2 module and GET cluster runs before 2026-12-09 are reported only.
 
 ---
 
@@ -250,8 +251,10 @@ All four executions completed successfully without reported errors.
 - [x] `ChunkTaskEngine` implemented and tested (`chunk_task_engine_test`, 9 checks).
 - [x] `ControlChannel` implemented and tested (`control_channel_test`, 10 checks); two-node run reported (commit `d03584c`).
 - [x] Stage 2 GET: `rendezvous_layer_test` (16 checks) — local 1–16 ranks; cluster 1–20 ranks single node and 8 ranks on two nodes (reported); missing-rank scenario.
-- [x] Stage 3 STEAL: `rendezvous_steal_test` (7 checks) — local 1–16 ranks; cluster two-node job 32197.
-- [~] **NEEDS VALIDATION** — Stage 3 STEAL single-node cluster runs (1–20 ranks) and the four `--fault=` scenarios on the cluster.
+- [x] Stage 3 STEAL: `rendezvous_steal_test` (7 checks originally) — local 1–16 ranks; cluster two-node job 32197 (historical, 7/7).
+- [x] Stage 3 STEAL suite expanded to 15 checks + `--missing-rank` (2026-12-09; test code only) — local 1–16 ranks (10 runs each); real Intel MPI: single node 1, 2, 3, 4, 8, 16, 20 ranks (job 35395) and two nodes × 4 ranks (job 35394), 15/15 everywhere.
+- [x] Stage 3 STEAL fatal paths on real Intel MPI (2026-12-09): `--fault=progress|test|partial|inflight` (jobs 35397–35400) and `--missing-rank` (job 35401) all reached `RendezvousFatalError` and `MPI_Abort(42)`.
+- [~] **NEEDS VALIDATION** — Engine inline copy fallback: never triggered in any run (timing-dependent).
 - [x] Two-node test-harness fix: STEAL chunk accounting uses node-communicator reductions (2026-11-26).
 
 ## 7. Implement and integrate the dynamic protocol
@@ -484,6 +487,9 @@ Do not sacrifice correctness and reproducible measurements to add more features.
 | 2026-11-26 | Two-node test-harness fix | `rendezvous_steal_test` chunk accounting switched to node-communicator reductions (node-local ranks repeat on every node). |
 | 2026-11-26 | Two-node GET/STEAL verification | PBS job `32197.master.local`, compute00.local + compute01.local, 4 ranks each (8 total), Intel MPI 2018 / GCC 4.8.5 / C++11, clean build in `/home/student4/.pbs_route/output/dynamic_mpi_build`: STEAL 7/7 (exit 0), GET 16/16 (exit 0), "TWO-NODE VERIFICATION PASSED". Evidence: `student4_20261126_004834_482512647.out`. Verifies two independent node-local executions, not cross-node stealing. Details: `docs/experiments.md` §6. |
 | 2026-11-26 | Documentation audit | README, task tracker and docs updated to the implemented state; `docs/PAPER_REPRODUCTION_AUDIT.md` created (provisional: slide deck only). Next: full-paper audit, then stencil integration. |
+| 2026-12-09 | STEAL suite expanded | `rendezvous_steal_test` 7 → 15 checks (multiple workers, large transfers, queue saturation, stale tokens, source lifetime, segment enforcement, size-mismatch error-FIN, slot reuse) + `--missing-rank`; test code only. Local emulation: 15/15 at 1–16 ranks (10 runs each), fault scenarios and missing-rank pass. |
+| 2026-12-09 | PBS scripts | `rendezvous_steal_2node.pbs` header fixed (`#!/bin/bash`, `#PBS -N`) and the dead copy after `exit 0` removed; new `experiments/pbs/` scripts: single-node STEAL sweep, regression, four fault scenarios, missing-rank. |
+| 2026-12-09 | Stage 3 real-MPI verification | Intel MPI 2018 Update 2 / GCC 4.8.5, no compiler warnings. Job 35394 (compute00 + compute01, 4 ranks each): STEAL 15/15, GET 16/16. Job 35395 (compute00): STEAL 15/15 at 1, 2, 3, 4, 8, 16, 20 ranks. Job 35396 (compute02): GET, ControlChannel (1–20) and all module suites (1–4) pass. Jobs 35397–35401: four fault scenarios and missing-rank reach the expected fatal path, `mpirun` exit 42. Details: `docs/experiments.md` §6a. |
 
 ---
 
@@ -492,7 +498,9 @@ Do not sacrifice correctness and reproducible measurements to add more features.
 - **Paper source (2026-11-26):** only the MUG'25 slide deck (`ProjectPaper.pdf`) is available; printed slides 14–16 are missing. COOP, popcount-driven selection/chunk sizing and the overlap design cannot be specified from the slides. Obtain the full IEEE Cluster 2025 paper before implementing them.
 - **PBS execution user (2026-11-26):** the custom `qsub` wrapper runs jobs as `student3` while the project belongs to `student4`; job scripts build into `/home/student4/.pbs_route/output/dynamic_mpi_build` (`make BUILD_DIR=...`). Clock-skew warnings were observed; `make clean` in the job script guarantees a fresh build.
 - **Two-node scope (2026-11-26):** the rendezvous components are node-local; two-node jobs run independent per-node instances. Inter-node halo traffic will use standard MPI in the integrated design.
-- **Repository PBS script (2026-11-26):** the committed `rendezvous_steal_2node.pbs` begins with ` -N rendezvous_steal_2node` instead of `#!/bin/bash` / `#PBS -N …`, and an older copy of the script is appended after its `exit 0`. Check it against the version that ran job 32197 before resubmitting.
+- **Repository PBS script (2026-11-26):** the committed `rendezvous_steal_2node.pbs` begins with ` -N rendezvous_steal_2node` instead of `#!/bin/bash` / `#PBS -N …`, and an older copy of the script is appended after its `exit 0`. Check it against the version that ran job 32197 before resubmitting. *(Fixed 2026-12-09. The `qsub` wrapper extracts `#PBS` lines wherever they appear, so the malformed first line only produced a harmless failing shell command.)*
+- **Clock skew (2026-12-09):** still observed (`make: … modification time 2138 s in the future` in job 35394); `make clean` in the job keeps builds fresh. Jobs that only run prebuilt binaries (`experiments/pbs/`) are not affected.
+- **Protocol scope (2026-12-09):** COOP and dynamic selection are not started; Stage 3 verification is complete for the forced STEAL protocol only.
 - *Historical (2026-11-18), superseded by the status above:* **Conventional Baseline Status (Tasks 1–5 Completed):** The conventional MPI 3D 7-point stencil baseline is fully implemented, verified, and operational. Grid allocation, deterministic initialization, local Jacobi kernel computation, Cartesian domain decomposition, and 6-face non-blocking halo exchange are functioning cleanly without lifecycle or output errors.
 - *Historical (2026-11-18), superseded:* **Separation of Baseline vs. Research Protocol:** The conventional baseline uses standard MPI point-to-point non-blocking communication (`MPI_Isend`/`MPI_Irecv`). The research paper's proposed dynamic communication protocol (receiver-initiated scheduling, SPSC metadata queues, SPMC work-stealing, popcount bitmask tracking, protocol switching, and library-managed receive buffers) has NOT yet been implemented; it remains the primary objective of Week 2. *(Update 2026-11-26: SPSC/SPMC queues, receiver-initiated RTS/FIN, GET and STEAL are now implemented; selection, COOP and library-managed buffers are not.)*
 - *Historical (2026-11-18):* **Adaptive Chunking Extension:** The adaptive chunking extension (Week 3) remains an empty skeleton and has NOT yet been implemented. *(Still true on 2026-11-26.)*
